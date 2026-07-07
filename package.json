@@ -1,0 +1,13 @@
+{
+  "name": "mentoros",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MentorOS — 与思想导师圆桌对话",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

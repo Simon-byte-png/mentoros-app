@@ -27,6 +27,7 @@ const MAX_PICK = 4;     // 圆桌建议人数上限（保证气泡与布局审�
 const histories = {};   // { id: [...] }
 let bubbles = {};       // 对话页当前的气泡控制器
 let selected = new Set();
+let bubbleResizeHandler = null;
 
 const SUGGESTS = [
   "如何做出重要的人生决策？",
@@ -76,6 +77,10 @@ const EGGS = [
 
 /* ==================== 登录 ==================== */
 function renderLogin() {
+  if (bubbleResizeHandler) {
+    window.removeEventListener("resize", bubbleResizeHandler);
+    bubbleResizeHandler = null;
+  }
   const app = $("#app"); app.innerHTML = "";
   app.appendChild(el(`
     <div class="login-wrap">
@@ -126,6 +131,10 @@ function topbar(rightHtml) {
 
 /* ==================== 导师选择页 ==================== */
 function renderSelect() {
+  if (bubbleResizeHandler) {
+    window.removeEventListener("resize", bubbleResizeHandler);
+    bubbleResizeHandler = null;
+  }
   selected = new Set();
   const app = $("#app"); app.innerHTML = "";
   app.appendChild(el(`
@@ -134,7 +143,7 @@ function renderSelect() {
         <button class="ghost-btn" id="logout">${I.logout}退出</button>`)}
       <div class="select-body">
         <h2 class="select-title">今天，想请教<span class="serif">谁</span>？</h2>
-        <p class="select-sub">选择一位单独交谈，或选择多位来一场圆桌讨论（建议不超过 ${MAX_PICK} 位）</p>
+        <p class="select-sub">选择 1 位单独交谈，选择 2～${MAX_PICK} 位直接进入辩论</p>
         <div class="groups" id="groups"></div>
       </div>
       <div class="select-foot">
@@ -181,8 +190,9 @@ function renderSelect() {
     const hint = $("#modehint");
     if (n === 0) hint.innerHTML = "先选择至少一位导师";
     else if (n === 1) hint.innerHTML = `将与 <b>${AGENTS.find(a => selected.has(a.id)).name}</b> 单独对话`;
-    else hint.innerHTML = `<b>圆桌讨论</b> · 已选 ${n} 位导师`;
+    else hint.innerHTML = `<b>多人辩论</b> · 已选 ${n} / ${MAX_PICK} 位导师`;
     $("#start").disabled = n === 0;
+    $("#start").innerHTML = `${n > 1 ? "进入辩论" : "开始对话"} ${I.arrow}`;
   }
   $("#start").onclick = () => { if (selected.size) renderChat([...selected]); };
 }
@@ -191,7 +201,8 @@ function renderSelect() {
 function renderChat(ids) {
   bubbles = {};
   const app = $("#app"); app.innerHTML = "";
-  const roundtable = ids.length > 1;
+  const isDebate = ids.length > 1;
+  const debateState = { topic: "", transcript: [] };
   app.appendChild(el(`
     <div class="stage">
       ${topbar(`<button class="ghost-btn" id="back">${I.back}换一批导师</button>`)}
@@ -200,32 +211,40 @@ function renderChat(ids) {
       </div>
       <div class="composer">
         <div class="talking-to" id="talkingto"></div>
-        ${roundtable ? `<div class="mode-seg" id="modeseg">
-          <button class="seg-btn on" data-mode="qa">💬 自由问答</button>
-          <button class="seg-btn" data-mode="debate">🔥 辩论模式</button>
-        </div>` : ""}
         <div class="input-row">
-          <textarea id="q" rows="1" placeholder="${roundtable ? "向在座的导师们提出你的问题…" : "说点什么，向导师提问…"}"></textarea>
-          <button class="send-btn" id="send" title="发送">${I.send}</button>
+          <textarea id="q" rows="1" placeholder="${isDebate ? "输入辩论话题，按发送确认…" : "说点什么，向导师提问…"}"></textarea>
+          <button class="send-btn" id="send" title="${isDebate ? "确认话题" : "发送"}">${I.send}</button>
         </div>
         <div class="suggests" id="suggests"></div>
       </div>
     </div>`));
   $("#back").onclick = () => renderSelect();
-  let mode = "qa";
 
   // 排布人物
   const lineup = $("#lineup");
+  const scene = $(".chat-scene");
   ids.forEach((id, i) => {
     const a = AGENTS.find(x => x.id === id);
+    const controlTag = isDebate ? "button" : "div";
+    const controlAttrs = isDebate ? `type="button" aria-label="请${a.name}发言"` : "";
     const fig = el(`
-      <div class="figure" data-id="${id}" style="--fg-accent:${a.accent};--d:${i * .6}s;animation-delay:${i * 90}ms">
-        <div class="portrait">${AVATAR_SVG[id]()}</div>
-        <div class="plate"><div class="nm">${a.name}</div><div class="tt">${a.title}</div></div>
+      <div class="figure${isDebate ? " interactive" : ""}" data-id="${id}" style="--fg-accent:${a.accent};--d:${i * .6}s;animation-delay:${i * 90}ms">
+        <${controlTag} class="speaker-button" ${controlAttrs}>
+          <div class="portrait">${AVATAR_SVG[id]()}</div>
+          <div class="plate"><div class="nm">${a.name}</div><div class="tt">${a.title}</div></div>
+        </${controlTag}>
       </div>`);
     lineup.appendChild(fig);
-    bubbles[id] = makeBubble(fig, a);
+    bubbles[id] = makeBubble(scene, fig, a);
+    if (isDebate) {
+      fig.querySelector(".speaker-button").onclick = () => debateTurn(ids, id, debateState);
+    }
   });
+
+  lineup.addEventListener("scroll", () => Object.values(bubbles).forEach((bubble) => bubble.position()));
+  if (bubbleResizeHandler) window.removeEventListener("resize", bubbleResizeHandler);
+  bubbleResizeHandler = () => Object.values(bubbles).forEach((bubble) => bubble.position());
+  window.addEventListener("resize", bubbleResizeHandler);
 
   // 彩蛋：每次点击轮换一句
   if (window.innerWidth > 640) {
@@ -242,39 +261,38 @@ function renderChat(ids) {
     });
   }
 
-  // 顶部“正在与…对话”
+  // 顶部当前会话状态
   const names = ids.map(id => AGENTS.find(a => a.id === id).name);
-  const defaultTalk = roundtable ? `圆桌讨论中 · <b>${names.join("　")}</b>` : `正在与 <b>${names[0]}</b> 对话`;
+  const defaultTalk = isDebate ? `<b>多人辩论</b> · 已选 ${ids.length} 位导师` : `正在与 <b>${names[0]}</b> 对话`;
   $("#talkingto").innerHTML = defaultTalk;
 
-  // 推荐问题（随模式切换）
+  // 推荐问题
   const drawSuggests = () => {
     const box = $("#suggests"); box.innerHTML = "";
-    (mode === "debate" ? SUGGESTS_DEBATE : SUGGESTS).forEach(s => {
+    (isDebate ? SUGGESTS_DEBATE : SUGGESTS).forEach(s => {
       const b = el(`<button class="sg">${s}</button>`);
       b.onclick = () => { const q = $("#q"); q.value = s; q.focus(); q.dispatchEvent(new Event("input")); };
       box.appendChild(b);
     });
   };
-
-  // 模式切换
-  const seg = $("#modeseg");
-  if (seg) seg.querySelectorAll(".seg-btn").forEach(btn => {
-    btn.onclick = () => {
-      if (asking) return;
-      mode = btn.dataset.mode;
-      seg.querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("on", b === btn));
-      $("#q").placeholder = mode === "debate" ? "出个话题，让他们辩一辩…（如：AI 会不会取代人？）" : "向在座的导师们提出你的问题…";
-      $("#talkingto").innerHTML = mode === "debate"
-        ? `🔥 辩论模式 · <b>${names.join("　")}</b> 将交锋 2~3 轮`
-        : defaultTalk;
-      drawSuggests();
-    };
-  });
   drawSuggests();
 
-  const go = () => (mode === "debate" ? debate(ids, names, defaultTalk) : ask(ids));
   const q = $("#q");
+  const commitTopic = () => {
+    if (asking) return;
+    const topic = q.value.trim();
+    if (!topic) { toast("先输入一个辩论话题"); q.focus(); return; }
+    debateState.topic = topic;
+    debateState.transcript = [];
+    ids.forEach(id => bubbles[id].clear());
+    document.querySelectorAll(".figure").forEach((fig) => fig.classList.remove("active"));
+    $("#talkingto").innerHTML = `话题「<b>${escapeHtml(topic)}</b>」`;
+    q.value = "";
+    q.style.height = "auto";
+    q.placeholder = "输入新话题，按发送后重新开始…";
+    toast("话题已定，点一位导师开口");
+  };
+  const go = () => (isDebate ? commitTopic() : ask(ids));
   q.addEventListener("input", () => { q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight, 104) + "px"; });
   q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); go(); } });
   $("#send").onclick = go;
@@ -282,17 +300,31 @@ function renderChat(ids) {
 }
 
 /* ==================== 气泡（打字机） ==================== */
-function makeBubble(fig, agent) {
+function makeBubble(scene, fig, agent) {
   let node = null, txtEl = null, queue = "", shown = "", timer = null, streaming = false;
+  const position = () => {
+    if (!node) return;
+    const sceneRect = scene.getBoundingClientRect();
+    const portraitRect = fig.querySelector(".portrait").getBoundingClientRect();
+    const bubbleWidth = node.offsetWidth;
+    const portraitCenter = portraitRect.left + portraitRect.width / 2 - sceneRect.left;
+    const left = Math.max(14, Math.min(portraitCenter - bubbleWidth / 2, sceneRect.width - bubbleWidth - 14));
+    const tailLeft = Math.max(24, Math.min(portraitCenter - left, bubbleWidth - 24));
+    node.style.left = `${Math.round(left)}px`;
+    node.style.bottom = `${Math.round(sceneRect.bottom - portraitRect.top + 18)}px`;
+    node.style.setProperty("--tail-left", `${Math.round(tailLeft)}px`);
+  };
   const ensure = () => {
     if (node) return;
     node = el(`<div class="bubble"><div class="who">${agent.name}</div><div class="txt"></div></div>`);
-    fig.appendChild(node); txtEl = node.querySelector(".txt"); fig.classList.add("speaking");
+    scene.appendChild(node); txtEl = node.querySelector(".txt"); fig.classList.add("speaking");
+    position();
   };
   const render = (final = false) => {
     if (!txtEl) return;
     txtEl.innerHTML = escapeHtml(cleanMd(shown)) + (final ? "" : `<span class="caret"></span>`);
     node.scrollTop = node.scrollHeight;
+    position();
   };
   const tick = () => {
     if (shown.length < queue.length) {
@@ -302,12 +334,13 @@ function makeBubble(fig, agent) {
     else { timer = null; render(true); }
   };
   return {
-    thinking() { ensure(); txtEl.innerHTML = `<span class="dots"><span></span><span></span><span></span></span>`; },
+    thinking() { ensure(); txtEl.innerHTML = `<span class="dots"><span></span><span></span><span></span></span>`; position(); },
     start() { ensure(); streaming = true; queue = shown = ""; if (!timer) tick(); },
     push(t) { ensure(); if (txtEl.querySelector(".dots")) txtEl.innerHTML = ""; queue += t; if (!timer) tick(); },
     finish() { streaming = false; },
     error(t) { ensure(); streaming = false; queue = t; if (!timer) tick(); },
     clear() { if (timer) { clearTimeout(timer); timer = null; } queue = shown = ""; streaming = false; if (node) node.remove(); node = txtEl = null; fig.classList.remove("speaking"); },
+    position,
   };
 }
 
@@ -347,26 +380,40 @@ async function ask(ids) {
   } finally { asking = false; $("#send").disabled = false; }
 }
 
-/* ==================== 辩论模式 ==================== */
-async function debate(ids, names, defaultTalk) {
+/* ==================== 手动点名辩论 ==================== */
+async function debateTurn(ids, speakerId, state) {
   if (asking) return;
-  const q = $("#q"); const topic = q.value.trim();
-  if (!topic) { toast("先出个话题，让他们辩一辩 🔥"); return; }
-  asking = true; $("#send").disabled = true; q.value = ""; q.style.height = "auto";
-  const seg = $("#modeseg"); seg?.classList.add("locked");
-  const setActive = (id) => document.querySelectorAll(".figure").forEach(f => f.classList.toggle("active", f.dataset.id === id));
-  const setRound = (r, total) => { $("#talkingto").innerHTML = `🔥 <b>辩论</b> · 第 ${r} / ${total} 轮 · 话题「${escapeHtml(topic)}」`; };
+  if (!state.topic) {
+    toast("先输入并确认一个辩论话题");
+    $("#q")?.focus();
+    return;
+  }
+
+  const agent = AGENTS.find((item) => item.id === speakerId);
+  asking = true;
+  $("#send").disabled = true;
+  document.querySelectorAll(".speaker-button").forEach((button) => { button.disabled = true; });
+  ids.forEach((id) => bubbles[id].clear());
+  document.querySelectorAll(".figure").forEach((fig) => fig.classList.toggle("active", fig.dataset.id === speakerId));
   $(".lineup")?.classList.add("debating");
-  ids.forEach(id => bubbles[id].clear());
+  $("#talkingto").innerHTML = `话题「${escapeHtml(state.topic)}」 · <b>${agent.name}</b> 正在发言`;
+  bubbles[speakerId].thinking();
+
+  let reply = "";
+  let failed = false;
   try {
     const r = await fetch(API("api/debate"), {
       method: "POST",
       headers: { "content-type": "application/json", "authorization": "Bearer " + store.token },
-      body: JSON.stringify({ topic, agentIds: ids }),
+      body: JSON.stringify({ topic: state.topic, agentIds: ids, speakerId, transcript: state.transcript }),
     });
     if (r.status === 401) { toast("登录已过期，请重新登录"); store.clear(); return renderLogin(); }
-    if (!r.ok || !r.body) throw new Error("网络错误");
-    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = ""; let total = 2;
+    if (!r.ok || !r.body) {
+      const payload = await r.json().catch(() => ({}));
+      throw new Error(payload.error || "网络错误");
+    }
+
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       buf += dec.decode(value, { stream: true }); let idx;
@@ -374,22 +421,25 @@ async function debate(ids, names, defaultTalk) {
         const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
         const line = chunk.split("\n").find(l => l.startsWith("data:")); if (!line) continue;
         let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
-        if (ev.type === "meta") { total = ev.rounds; }
-        else if (ev.type === "round") { setRound(ev.round, total); }
-        else if (ev.type === "start") { setActive(ev.agentId); bubbles[ev.agentId]?.clear(); bubbles[ev.agentId]?.start(); }
-        else if (ev.type === "delta") { bubbles[ev.agentId]?.push(ev.text); }
-        else if (ev.type === "done") { bubbles[ev.agentId]?.finish(); }
-        else if (ev.type === "error") { bubbles[ev.agentId]?.error(ev.text || "（我先想想）"); }
+        if (ev.type === "start") bubbles[speakerId].start();
+        else if (ev.type === "delta") { bubbles[speakerId].push(ev.text); reply += ev.text; }
+        else if (ev.type === "done") bubbles[speakerId].finish();
+        else if (ev.type === "error") { failed = true; bubbles[speakerId].error(ev.text || "（我先想想）"); }
       }
     }
-    $("#talkingto").innerHTML = `🔥 辩论结束 · 换个话题再战一场？`;
-  } catch {
-    toast("辩论中断了，稍后再试");
-    $("#talkingto").innerHTML = defaultTalk;
+
+    if (reply && !failed) {
+      state.transcript = [...state.transcript, { agentId: speakerId, text: reply }].slice(-24);
+    }
+    $("#talkingto").innerHTML = `话题「<b>${escapeHtml(state.topic)}</b>」 · 已发言 ${state.transcript.length} 次`;
+  } catch (error) {
+    bubbles[speakerId].error("（连接出了点问题，稍后再试）");
+    toast(error.message || "辩论中断了，稍后再试");
+    $("#talkingto").innerHTML = `话题「<b>${escapeHtml(state.topic)}</b>」`;
   } finally {
-    asking = false; $("#send").disabled = false;
-    seg?.classList.remove("locked");
-    document.querySelectorAll(".figure").forEach(f => f.classList.remove("active"));
+    asking = false;
+    if ($("#send")) $("#send").disabled = false;
+    document.querySelectorAll(".speaker-button").forEach((button) => { button.disabled = false; });
     $(".lineup")?.classList.remove("debating");
   }
 }
